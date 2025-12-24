@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>Loken's Perfect Geometric Star</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <script src="https://unpkg.com/three@0.157.0/build/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    
+    <style>
+        body { margin: 0; background: #000000; overflow: hidden; font-family: sans-serif; }
+        
+        .input_video {
+            position: absolute; top: 10px; left: 10px;
+            width: 160px; height: 120px; 
+            border-radius: 8px; border: 2px solid rgba(255,215,0,0.3);
+            z-index: 100; transform: scaleX(-1);
+            opacity: 0.5; pointer-events: none;
+        }
+
+        #status {
+            position: fixed; bottom: 30px; width: 100%; text-align: center;
+            color: rgba(255, 240, 200, 1); font-size: 1.2rem; pointer-events: none;
+            text-shadow: 0 0 15px rgba(255, 215, 0, 0.6);
+            transition: opacity 0.5s;
+            font-weight: bold;
+            z-index: 101;
+        }
+
+        #gesture-debug {
+            position: absolute; top: 10px; right: 10px;
+            color: #00ff00; font-family: monospace; font-size: 14px;
+            background: rgba(0,0,0,0.6); padding: 8px;
+            border-radius: 4px; pointer-events: none; text-align: right;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="status">正在雕刻完美五角星...<br><span style="font-size:0.8em;">请允许摄像头权限</span></div>
+    <div id="gesture-debug">等待手势...</div>
+
+    <video class="input_video" playsinline></video>
+
+    <script type="module">
+        // ---------------------------------------------------------
+        // 1. 核心变量
+        // ---------------------------------------------------------
+        let isExploded = true; 
+        const SMOOTHNESS = 0.05; 
+        let currentLerp = 1.0; 
+
+        let scene, camera, renderer;
+        let treeParticles, treeGeo;
+        let starParticles, starGeo;
+        let ribbonParticles, ribbonGeo;
+        
+        // 粒子数配置
+        const PARTICLE_COUNT = 35000; 
+        const STAR_PARTICLE_COUNT = 5000; // 星星要密才好看
+        const RIBBON_COUNT = 5500;
+
+        const treeTargets = new Float32Array(PARTICLE_COUNT * 3);
+        const textTargets = new Float32Array(PARTICLE_COUNT * 3);
+        const ribbonTreeTargets = new Float32Array(RIBBON_COUNT * 3);
+        const ribbonRandomTargets = new Float32Array(RIBBON_COUNT * 3);
+
+        // ---------------------------------------------------------
+        // 2. 数据生成 (保持文字清晰)
+        // ---------------------------------------------------------
+        function generateTextTargets() {
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            const width = 2000; const height = 1000;
+            canvas.width = width; canvas.height = height;
+
+            ctx.fillStyle = '#000000'; ctx.fillRect(0, 0, width, height);
+            ctx.fillStyle = '#FFFFFF'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            
+            ctx.font = '900 280px "Arial Black", sans-serif'; 
+            ctx.fillText("Loken", width / 2, height / 2 - 120);
+            ctx.font = 'bold 110px "Arial", sans-serif';
+            ctx.fillText("Merry Christmas", width / 2, height / 2 + 90);
+
+            const imageData = ctx.getImageData(0, 0, width, height);
+            const data = imageData.data;
+            const validPoints = [];
+            const step = 4; 
+
+            for (let y = 0; y < height; y += step) {
+                for (let x = 0; x < width; x += step) {
+                    if (data[(y * width + x) * 4] > 100) { 
+                        const px = (x - width / 2) * 0.04; 
+                        const py = -(y - height / 2) * 0.04 + 10;
+                        validPoints.push(px, py, 0);
+                    }
+                }
+            }
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                if (i < validPoints.length / 3) {
+                    textTargets[i*3] = validPoints[i*3];
+                    textTargets[i*3+1] = validPoints[i*3+1];
+                    textTargets[i*3+2] = validPoints[i*3+2];
+                } else {
+                    const r = 50 + Math.random() * 40;
+                    const theta = Math.random() * Math.PI * 2;
+                    const phi = Math.acos(2 * Math.random() - 1);
+                    textTargets[i*3] = r * Math.sin(phi) * Math.cos(theta);
+                    textTargets[i*3+1] = r * Math.sin(phi) * Math.sin(theta);
+                    textTargets[i*3+2] = r * Math.cos(phi);
+                }
+            }
+        }
+
+        // ---------------------------------------------------------
+        // 3. Three.js 初始化
+        // ---------------------------------------------------------
+        function createGlowTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 32; canvas.height = 32;
+            const ctx = canvas.getContext('2d');
+            const grad = ctx.createRadialGradient(16, 16, 0, 16, 16, 16);
+            grad.addColorStop(0, 'rgba(255, 255, 255, 1)'); 
+            grad.addColorStop(0.4, 'rgba(255, 230, 200, 0.6)');
+            grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+            ctx.fillStyle = grad; ctx.fillRect(0, 0, 32, 32);
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        function initThree() {
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000000, 0.012); 
+
+            camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 8, 45); camera.lookAt(0, 10, 0); 
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            renderer.toneMappingExposure = 1.15; 
+            document.body.appendChild(renderer.domElement);
+
+            generateTextTargets();
+            createTreeData();
+            createRibbonData();
+
+            createParticles();     
+            createRibbons();       
+            createParticleStar();  
+
+            window.addEventListener('resize', () => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            });
+        }
+
+        // ---------------------------------------------------------
+        // ★★★ 终极修正：数学级 3D 五角星 ★★★
+        // ---------------------------------------------------------
+        function createParticleStar() {
+            starGeo = new THREE.BufferGeometry();
+            const positions = [];
+            const colors = [];
+            
+            const cCore = new THREE.Color(0xFFFFFF); // 核心极白
+            const cTip = new THREE.Color(0xFFD700);  // 尖端纯金
+
+            // ★ 几何参数 - 决定形状的关键
+            const outerR = 1.6; // 外半径
+            const innerR = 0.6; // 内半径 (必须很小，才能形成尖锐的角！)
+            const depth = 0.5;  // 星星的厚度
+
+            // 定义五角星的 10 个基准点 (Z=0 平面)
+            const baseVertices = [];
+            for (let i = 0; i < 10; i++) {
+                // 偶数是尖(Tip)，奇数是凹(Valley)
+                const r = (i % 2 === 0) ? outerR : innerR;
+                // 调整角度让尖角朝上
+                const angle = i * (Math.PI * 2 / 10) - Math.PI / 2;
+                baseVertices.push({
+                    x: Math.cos(angle) * r,
+                    y: Math.sin(angle) * r,
+                    z: 0
+                });
+            }
+
+            // 定义两个顶点 (Z轴的前后)
+            const frontTip = { x: 0, y: 0, z: depth };
+            const backTip = { x: 0, y: 0, z: -depth };
+            const center = { x: 0, y: 0, z: 0 };
+
+            // 生成粒子
+            for (let i = 0; i < STAR_PARTICLE_COUNT; i++) {
+                // 1. 随机选择五角星的一个“扇区”（共10个扇区）
+                const sector = Math.floor(Math.random() * 10);
+                
+                // 2. 扇区对应的两个基准点
+                const pA = center; // 中心
+                const pB = baseVertices[sector]; // 当前点
+                const pC = baseVertices[(sector + 1) % 10]; // 下一个点
+                
+                // 3. 随机选择前面还是后面
+                const isFront = Math.random() > 0.5;
+                const pApex = isFront ? frontTip : backTip;
+
+                // 4. 在四面体 (Center, pB, pC, Apex) 内部随机生成点
+                // 这是一个从中心向外发射的锥体
+                
+                // 使用重心坐标在四面体内采样
+                let r1 = Math.random();
+                let r2 = Math.random();
+                let r3 = Math.random();
+
+                // 简单的折叠算法保证点在四面体内
+                if (r1 + r2 > 1) { r1 = 1 - r1; r2 = 1 - r2; }
+                if (r2 + r3 > 1) { r2 = 1 - r2; r3 = 1 - r3; }
+                if (r1 + r2 + r3 > 1) {
+                     // 再次折叠，或者简单丢弃重试 (为了均匀性，这里用简单加权)
+                     // 既然是粒子，我们用更简单的 "加权混合"
+                     // 重新生成：
+                     const w1 = Math.random();
+                     const w2 = Math.random();
+                     const w3 = Math.random();
+                     const w4 = Math.random();
+                     const sum = w1 + w2 + w3 + w4;
+                     
+                     // 这是数学上严谨的四面体内部点
+                     var x = (w1 * pA.x + w2 * pB.x + w3 * pC.x + w4 * pApex.x) / sum;
+                     var y = (w1 * pA.y + w2 * pB.y + w3 * pC.y + w4 * pApex.y) / sum;
+                     var z = (w1 * pA.z + w2 * pB.z + w3 * pC.z + w4 * pApex.z) / sum;
+                } else {
+                     // 备用简单算法：在底面三角形取点，然后向顶点插值
+                     // 这种方法会让核心更密，看起来更亮，正合我意
+                     let s = Math.sqrt(Math.random()); 
+                     let t = Math.random();
+                     // 三角形 pA, pB, pC 内的点
+                     let bx = (1-s) * pA.x + s * (1-t) * pB.x + s * t * pC.x;
+                     let by = (1-s) * pA.y + s * (1-t) * pB.y + s * t * pC.y;
+                     let bz = (1-s) * pA.z + s * (1-t) * pB.z + s * t * pC.z; // 0
+
+                     // 向顶点拉伸
+                     let h = Math.random(); // 0~1
+                     // 为了让表面清楚一点，稍微偏向表面
+                     h = 1 - Math.sqrt(Math.random()); 
+
+                     x = bx + (pApex.x - bx) * h;
+                     y = by + (pApex.y - by) * h;
+                     z = bz + (pApex.z - bz) * h;
+                }
+
+                positions.push(x, y, z);
+
+                // 颜色逻辑：
+                // 离中心越远(尖端)，越金黄；离中心越近(内部)，越白
+                const dist = Math.sqrt(x*x + y*y + z*z);
+                const colorMix = Math.min(1, dist / outerR);
+                const c = cCore.clone().lerp(cTip, colorMix);
+                colors.push(c.r, c.g, c.b);
+            }
+
+            starGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+            starGeo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+            
+            const mat = new THREE.PointsMaterial({
+                size: 0.12, // 粒子细腻一点，勾勒锐利边缘
+                map: createGlowTexture(),
+                vertexColors: true,
+                transparent: true,
+                opacity: 0.95, 
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+
+            starParticles = new THREE.Points(starGeo, mat);
+            starParticles.position.set(0, 21.6, 0); // 放在树尖
+            scene.add(starParticles);
+        }
+
+        function createTreeData() {
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const h = Math.random() * 22; 
+                const rBase = (1 - h / 23) * 7.5 + Math.random() * 0.5;
+                const angle = h * 5 + Math.random() * Math.PI * 2; 
+                treeTargets[i*3] = Math.cos(angle) * rBase;
+                treeTargets[i*3+1] = h - 2; 
+                treeTargets[i*3+2] = Math.sin(angle) * rBase;
+            }
+        }
+
+        function createRibbonData() {
+            for (let i = 0; i < RIBBON_COUNT; i++) {
+                const h = (i / RIBBON_COUNT) * 22; 
+                const rBase = (1 - h / 23.5) * 8.5; 
+                const angle = h * 4 + Math.PI * 2; 
+                ribbonTreeTargets[i*3] = Math.cos(angle) * rBase;
+                ribbonTreeTargets[i*3+1] = h - 2; 
+                ribbonTreeTargets[i*3+2] = Math.sin(angle) * rBase;
+
+                const r = 30 + Math.random() * 20;
+                const theta = Math.random() * Math.PI * 2;
+                const phi = Math.acos(2 * Math.random() - 1);
+                ribbonRandomTargets[i*3] = r * Math.sin(phi) * Math.cos(theta);
+                ribbonRandomTargets[i*3+1] = r * Math.sin(phi) * Math.sin(theta);
+                ribbonRandomTargets[i*3+2] = r * Math.cos(phi);
+            }
+        }
+
+        function createParticles() {
+            treeGeo = new THREE.BufferGeometry();
+            const positions = new Float32Array(PARTICLE_COUNT * 3);
+            const colors = [];
+            const c1 = new THREE.Color('#D42426'); 
+            const c2 = new THREE.Color('#2E8B57'); 
+            const c3 = new THREE.Color('#FFFFFF'); 
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                positions[i*3] = textTargets[i*3]; positions[i*3+1] = textTargets[i*3+1]; positions[i*3+2] = textTargets[i*3+2];
+                let color;
+                const rnd = Math.random();
+                if(rnd < 0.3) color = c3; 
+                else if (rnd < 0.7) color = c2; 
+                else color = c1;
+                colors.push(color.r, color.g, color.b);
+            }
+            treeGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            treeGeo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+            
+            const mat = new THREE.PointsMaterial({ size: 0.23, map: createGlowTexture(), vertexColors: true, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false });
+            treeParticles = new THREE.Points(treeGeo, mat);
+            scene.add(treeParticles);
+        }
+
+        function createRibbons() {
+            ribbonGeo = new THREE.BufferGeometry();
+            const positions = new Float32Array(RIBBON_COUNT * 3);
+            const colors = [];
+            for(let i=0; i<RIBBON_COUNT; i++){
+                positions[i*3] = ribbonRandomTargets[i*3]; positions[i*3+1] = ribbonRandomTargets[i*3+1]; positions[i*3+2] = ribbonRandomTargets[i*3+2];
+                colors.push(1.0, 0.85, 0.5); 
+            }
+            ribbonGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            ribbonGeo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+            ribbonParticles = new THREE.Points(ribbonGeo, new THREE.PointsMaterial({ size: 0.16, map: createGlowTexture(), vertexColors: true, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false }));
+            scene.add(ribbonParticles);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const targetLerp = isExploded ? 1.0 : 0.0;
+            currentLerp += (targetLerp - currentLerp) * SMOOTHNESS;
+
+            const treePos = treeGeo.attributes.position.array;
+            for (let i = 0; i < PARTICLE_COUNT * 3; i++) {
+                treePos[i] = treeTargets[i] * (1 - currentLerp) + textTargets[i] * currentLerp;
+                treePos[i+1] = treeTargets[i+1] * (1 - currentLerp) + textTargets[i+1] * currentLerp;
+                treePos[i+2] = treeTargets[i+2] * (1 - currentLerp) + textTargets[i+2] * currentLerp;
+            }
+            treeGeo.attributes.position.needsUpdate = true;
+
+            const ribbonPos = ribbonGeo.attributes.position.array;
+            for (let i = 0; i < RIBBON_COUNT * 3; i++) {
+                ribbonPos[i] = ribbonTreeTargets[i] * (1 - currentLerp) + ribbonRandomTargets[i] * currentLerp;
+                ribbonPos[i+1] = ribbonTreeTargets[i+1] * (1 - currentLerp) + ribbonRandomTargets[i+1] * currentLerp;
+                ribbonPos[i+2] = ribbonTreeTargets[i+2] * (1 - currentLerp) + ribbonRandomTargets[i+2] * currentLerp;
+            }
+            ribbonGeo.attributes.position.needsUpdate = true;
+
+            const rotSpeed = 0.003 * (1 - currentLerp);
+            treeParticles.rotation.y += rotSpeed;
+            ribbonParticles.rotation.y += rotSpeed;
+
+            if (starParticles) {
+                // 星星自转
+                starParticles.rotation.y -= 0.02; 
+                // 呼吸效果
+                const pulse = 1 + Math.sin(Date.now() * 0.003) * 0.05;
+                const scale = Math.max(0.01, (1 - currentLerp) * pulse);
+                starParticles.scale.set(scale, scale, scale);
+                
+                // 变成文字时，星星缩小并透明
+                starParticles.material.opacity = Math.max(0, 1 - currentLerp * 1.5);
+                starParticles.position.y = 21.6 + Math.sin(Date.now() * 0.002) * 0.3;
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        // ---------------------------------------------------------
+        // 5. MediaPipe 手势识别
+        // ---------------------------------------------------------
+        const videoElement = document.getElementsByClassName('input_video')[0];
+        const statusElement = document.getElementById('status');
+        const debugElement = document.getElementById('gesture-debug');
+
+        function dist(p1, p2) {
+            return Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2));
+        }
+
+        function onResults(results) {
+            if (statusElement.style.opacity !== '0' && results.multiHandLandmarks) {
+                statusElement.innerHTML = "魔法已连接!<br>🖐 张开 = 名字 | ✊ 握拳 = 圣诞树";
+                setTimeout(() => { statusElement.style.opacity = '0'; }, 4000);
+            }
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const hand = results.multiHandLandmarks[0];
+                const wrist = hand[0];
+                const middleMCP = hand[9];
+                const palmSize = dist(wrist, middleMCP);
+
+                const tips = [4, 8, 12, 16, 20];
+                let totalTipDist = 0;
+                tips.forEach(idx => { totalTipDist += dist(wrist, hand[idx]); });
+                const avgTipDist = totalTipDist / 5;
+
+                const ratio = avgTipDist / palmSize;
+
+                debugElement.innerHTML = `手掌尺寸: ${palmSize.toFixed(3)}<br>伸展比例: <span style="color:${ratio>1.4?'#0f0':(ratio<1.1?'#ff0':'#fff')}">${ratio.toFixed(2)}</span><br>状态: ${isExploded ? '张开' : '握拳'}`;
+
+                if (ratio > 1.4) isExploded = true;
+                else if (ratio < 1.1) isExploded = false;
+
+            } else {
+                debugElement.innerText = "未检测到手...";
+            }
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+        
+        hands.setOptions({
+            maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5
+        });
+        
+        hands.onResults(onResults);
+
+        initThree();
+        animate();
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({image: videoElement}); },
+            width: 640, height: 480
+        });
+        cameraUtils.start();
+
+    </script>
+</body>
+</html>
